@@ -1,0 +1,88 @@
+from src.redis.config import Redis
+import asyncio
+
+from src.redis.config import Redis
+import asyncio
+from src.model.gptj import GPT
+from src.redis.cache import Cache
+from src.chat import Message
+from src.redis.stream import streamConsumer
+from src.redis.producer import Producer
+
+redis = Redis()
+
+async def main():
+    json_client = redis.create_rejson_connection()
+    redis_client = await redis.create_connection()
+    consumer = streamConsumer(redis_client)
+    cache = Cache(json_client)
+    producer = Producer(redis_client)
+
+    print("Stream consumer started")
+    print("Stream waiting for new messages")
+
+    while True:
+        response = await consumer.consume_stream(stream_channel="message_channel", count=1, block=0)
+
+        if response:
+            for stream, messages in response:
+                # Get message from stream, and extract token, message data and message id
+                for message in messages:
+                    message_id = message[0]
+                    token = [k.decode('utf-8')
+                             for k, v in message[1].items()][0]
+                    message = [v.decode('utf-8')
+                               for k, v in message[1].items()][0]
+
+                    # Create a new message instance and add to cache, specifying the source as human
+                    msg = Message(msg=message)
+
+                    await cache.add_message_to_cache(
+                        token=token,
+                        source="human",
+                        message_data=msg.model_dump(mode="json"),
+                    )
+
+                    # Get chat history from cache
+                    data = await cache.get_chat_history(token=token)
+
+                    # Clean message input and send to query
+                    message_data = data["messages"][-4:]
+                    messages = []
+
+                    for item in message_data:
+                        content = item["msg"]
+                        if content.startswith("Human: "):
+                            role = "user"
+                            content = content[len("Human: "):]
+                        elif content.startswith("Bot: "):
+                            role = "assistant"
+                            content = content[len("Bot: "):]
+                        else:
+                            role = "user"
+                        messages.append({"role": role, "content": content})
+
+                    res = GPT().query(messages)
+                    print("GPT: ",res)
+                    msg = Message(
+                        msg=res
+                    )
+
+                    stream_data = {}
+                    stream_data[str(token)] = str(msg.model_dump())
+
+                    await producer.add_to_stream(stream_data, "response_channel")
+
+                    await cache.add_message_to_cache(
+                        token=token,
+                        source="bot",
+                        message_data=msg.model_dump(mode="json"),
+                    )
+
+                # Delete messaage from queue after it has been processed
+
+                await consumer.delete_message(stream_channel="message_channel", message_id=message_id)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
